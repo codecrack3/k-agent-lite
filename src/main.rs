@@ -820,8 +820,9 @@ Complete the task by:
                 let response_message = response.choices.first().unwrap().message.clone();
                 
                 if let Some(content) = &response_message.content {
-                    // do not print content if empty
-                    if !content.is_empty() {
+                    // Only print if content has actual non-whitespace text
+                    let trimmed_content = content.trim();
+                    if !trimmed_content.is_empty() {
                         println!("\n{}", "Your Result:".cyan().bold());
                         render_markdown(content);
                         println!();
