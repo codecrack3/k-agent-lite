@@ -820,9 +820,12 @@ Complete the task by:
                 let response_message = response.choices.first().unwrap().message.clone();
                 
                 if let Some(content) = &response_message.content {
-                    println!("\n{}", "Your Result:".cyan().bold());
-                    render_markdown(content);
-                    // println!();
+                    // do not print content if empty
+                    if !content.is_empty() {
+                        println!("\n{}", "Your Result:".cyan().bold());
+                        render_markdown(content);
+                        println!();
+                    }
                 }
                 
                 messages.push(response_message.clone());
