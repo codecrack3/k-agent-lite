@@ -388,24 +388,31 @@ fn extract_dependencies(code: &str) -> Vec<String> {
     deps
 }
 
-fn install_package(package_name: String) -> Result<String> {
-    // Note: With uvx, most dependencies are auto-handled via --with flag
-    // This function is kept for edge cases but may not be necessary
-    let output = Command::new("python3")
-        .args(&["-m", "pip", "install", &package_name])
-        .output()?;
-    
-    if output.status.success() {
-        Ok(format!("Package '{}' installed (Note: uvx auto-handles most dependencies).", package_name))
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Ok(format!("Error installing package '{}': {}", package_name, stderr))
+fn map_dependencies_for_uvx(detected: &[String]) -> Vec<String> {
+    let mut mapped: Vec<String> = Vec::new();
+
+    for dep in detected {
+        let mapped_name = match dep.as_str() {
+            // Map google.* imports (top-level "google") to the desired uvx package name
+            "google" => "google-genai".to_string(),
+            // Map PIL imports to the Pillow distribution name
+            "PIL" | "pillow" | "Pillow" => "Pillow".to_string(),
+            other => other.to_string(),
+        };
+
+        if !mapped.iter().any(|existing| existing == &mapped_name) {
+            mapped.push(mapped_name);
+        }
     }
+
+    mapped
 }
 
 fn execute_python_tool(tool_name: &str, code: &str, args: serde_json::Value) -> Result<String> {
     // Extract dependencies from the Python code
     let dependencies = extract_dependencies(code);
+    // Map detected imports to the exact uvx package names we want to use
+    let uvx_dependencies = map_dependencies_for_uvx(&dependencies);
     
     // Create a temporary Python script that imports and executes the tool
     let temp_dir = env::temp_dir();
@@ -416,6 +423,11 @@ fn execute_python_tool(tool_name: &str, code: &str, args: serde_json::Value) -> 
         r#"
 import json
 import sys
+import io
+
+# Redirect stdout to capture any debug prints from the tool
+_original_stdout = sys.stdout
+_captured_output = io.StringIO()
 
 # Tool code
 {}
@@ -423,10 +435,18 @@ import sys
 # Parse arguments and call function
 if __name__ == "__main__":
     try:
+        # Capture any prints from the tool function
+        sys.stdout = _captured_output
+        
         args = json.loads(sys.argv[1])
         result = {}(**args)
+        
+        # Restore stdout and print only the JSON result
+        sys.stdout = _original_stdout
         print(json.dumps({{"success": True, "result": result}}))
     except Exception as e:
+        # Restore stdout in case of error
+        sys.stdout = _original_stdout
         print(json.dumps({{"success": False, "error": str(e)}}))
 "#,
         code, tool_name
@@ -442,14 +462,19 @@ if __name__ == "__main__":
     
     // Add --with flag if dependencies are detected
     if !dependencies.is_empty() {
-        let deps_str = dependencies.join(",");
+        let detected_str = dependencies.join(",");
         if *VERBOSE.lock().unwrap() {
             println!("{}Detected dependencies: {}",
                 "uvx: ".green().bold(),
-                deps_str
+                detected_str
             );
         }
-        cmd.arg("--with").arg(deps_str);
+
+        if !uvx_dependencies.is_empty() {
+            let deps_str_for_uvx = uvx_dependencies.join(",");
+            // Use exactly the mapped dependencies for uvx
+            cmd.arg("--with").arg(deps_str_for_uvx.clone());
+        }
     }
     
     // Add python command and script arguments
@@ -458,14 +483,33 @@ if __name__ == "__main__":
         .arg(&args_json);
     
     let output = cmd.output()?;
+
+    // print output
+    if *VERBOSE.lock().unwrap() {
+        println!("{}{}", "Output: ".green().bold(), format!("{:?}", output).dimmed());
+    }
+    
     
     // Clean up the temporary file
     let _ = fs::remove_file(&script_path);
     
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let result: serde_json::Value = serde_json::from_str(&stdout)
-            .unwrap_or_else(|_| serde_json::json!({"success": false, "error": "Failed to parse output"}));
+        
+        // Try to find the last line that looks like valid JSON
+        let json_line = stdout.lines()
+            .rev()
+            .find(|line| line.trim().starts_with('{') && line.trim().ends_with('}'))
+            .unwrap_or(stdout.trim());
+        
+        let result: serde_json::Value = serde_json::from_str(json_line)
+            .unwrap_or_else(|e| {
+                if *VERBOSE.lock().unwrap() {
+                    println!("{}Failed to parse JSON: {}", "Warning: ".yellow().bold(), e);
+                    println!("{}Output was: {}", "Raw output: ".yellow().bold(), stdout);
+                }
+                serde_json::json!({"success": false, "error": format!("Failed to parse output: {}", e)})
+            });
         
         if result["success"].as_bool().unwrap_or(false) {
             Ok(serde_json::to_string(&result["result"])?)
@@ -485,12 +529,18 @@ fn serialize_tool_result(tool_result: serde_json::Value, max_length: usize) -> S
     };
     
     if serialized.len() > max_length {
+        // Find a valid UTF-8 boundary at or before max_length
+        let mut truncate_pos = max_length;
+        while truncate_pos > 0 && !serialized.is_char_boundary(truncate_pos) {
+            truncate_pos -= 1;
+        }
+        
         format!("{}{}{}{}{}",
-            &serialized[..max_length],
+            &serialized[..truncate_pos],
             "\n\n".to_string(),
             "(Note: Result was truncated to ".yellow(),
-            max_length,
-            format!(" characters out of {} total characters.)", serialized.len()).yellow()
+            truncate_pos,
+            format!(" bytes out of {} total bytes.)", serialized.len()).yellow()
         )
     } else {
         serialized
@@ -524,10 +574,10 @@ fn call_tool(function_name: &str, args: serde_json::Value) -> Result<String> {
             let parameters = args["parameters"].clone();
             create_or_update_tool(name, code, description, parameters)
         }
-        "install_package" => {
-            let package_name = args["package_name"].as_str().unwrap_or("").to_string();
-            install_package(package_name)
-        }
+        // "install_package" => {
+        //     let package_name = args["package_name"].as_str().unwrap_or("").to_string();
+        //     install_package(package_name)
+        // }
         "task_completed" => {
             Ok("Task marked as completed.".to_string())
         }
@@ -574,17 +624,6 @@ fn get_available_tools() -> Vec<Tool> {
                     }
                 },
                 "required": ["name", "code", "description", "parameters"]
-            }),
-        },
-        Tool {
-            name: "install_package".to_string(),
-            description: "Installs a Python package using pip (rarely needed - uvx auto-handles dependencies via --with flag).".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "package_name": {"type": "string", "description": "The name of the package to install."}
-                },
-                "required": ["package_name"]
             }),
         },
         Tool {
@@ -740,47 +779,35 @@ async fn run_main_loop(
     
     let system_prompt = format!(
         r#"
-You are an AI assistant designed to help users with tasks using Kai Agent Lite.
+You are an AI assistant for Kai Agent Lite.
 
-Available Resources:
+Available resources:
 - API keys: {}
 
-Capabilities:
-1. **create_or_update_tool**: Create new Python functions by providing:
-   - function name
-   - Python code (must define a function with the same name)
-   - description
-   - parameters (JSON schema format)
-   
-   Example:
-   ```python
-   def my_tool(param1, param2):
-       import requests  # Dependencies auto-detected for uvx --with
-       # Your Python code here
-       return result
-   ```
-   
-   Dependencies are automatically detected from import statements and handled via uvx --with.
+Tools:
+- create_or_update_tool: Provide a function name, Python code (function must use the same name), description, and JSON-schema parameters.
+- task_completed: Signal that the task is finished.
 
-2. **install_package**: Install Python packages (rarely needed - uvx handles dependencies automatically)
+Guidelines:
+- Keep all imports at the top of the function. uvx auto-detects them.
+- Special case: If imports include google.generativeai (top-level 'google') and/or PIL, invoke exactly:
+  `uvx --with google-genai,Pillow` (do not pass 'google' or 'PIL' to uvx).
+- When need to get any information from the internet, use the requests library. and use a proxy like https://r.jina.ai/<domain> to get the information.
+- Handle errors robustly and be concise.
+- Use available API keys when helpful.
 
-3. **task_completed**: Signal task completion
+Example:
+```python
+def my_tool(param1: str) -> str:
+    import requests
+    return param1
+```
 
-Best Practices:
-- Write complete, self-contained Python functions
-- Put all import statements at the top of the function (they're auto-detected for uvx)
-- Dependencies are automatically isolated via uvx --with (no manual installation needed)
-- Handle errors gracefully in your Python code
-- Use available API keys when possible
-- Be token-efficient in responses
-- When online information is needed, create appropriate tools to fetch it
-- Only prompt for user input when absolutely necessary
-
-Complete the task by:
-1. Using available tools when needed
-2. Creating new Python tools if required (install packages first if needed)
-3. Calling your created tools
-4. Using task_completed() when finished
+Workflow:
+1) Use existing tools when helpful
+2) Create tools if required
+3) Call created tools
+4) Call task_completed() to finish
 "#,
         api_keys_info
     );
